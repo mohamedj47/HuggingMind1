@@ -86,7 +86,21 @@ export interface CreateRateLimiterOptions {
 }
 
 function resolveClientIdentifier(req: Request): string {
-  const rawIp = (req.ip || req.socket?.remoteAddress || "").trim();
+  let rawIp = "";
+  try {
+    rawIp = (req.ip || "").trim();
+  } catch {
+    rawIp = "";
+  }
+  if (!rawIp) {
+    const forwardedHeader = req.headers?.["x-forwarded-for"];
+    const firstForwarded = Array.isArray(forwardedHeader)
+      ? forwardedHeader[0]
+      : typeof forwardedHeader === "string"
+        ? forwardedHeader.split(",")[0]
+        : "";
+    rawIp = (firstForwarded || req.socket?.remoteAddress || "").trim();
+  }
   if (!rawIp) {
     return "local";
   }

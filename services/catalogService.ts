@@ -441,7 +441,9 @@ export async function queryUnifiedCatalog(
     hfMode = hfRes.mode;
     if (hfRes.mode === 'fallback') {
       warnings.push(
-        hfRes.error || 'Hugging Face Hub upstream is temporarily unavailable; showing available native resources.'
+        hfRes.error
+          ? `Hugging Face external catalog unavailable: ${hfRes.error} Showing HuggingMind native resources.`
+          : 'Hugging Face Hub upstream is temporarily unavailable; showing available native resources.'
       );
     }
     for (const item of hfRes.items) {

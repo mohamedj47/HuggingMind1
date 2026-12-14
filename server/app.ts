@@ -67,6 +67,7 @@ import {
   isSecretLikeSupabaseKey,
   isServerlessRuntime,
   redactPreflightSecrets,
+  syncSupabaseAuthSiteAndSmtp,
 } from "./supabaseConfig.ts";
 import {
   collectReadOnlySupabaseInspection,
@@ -678,26 +679,31 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
   });
 
   expressApp.get("/api/hf/search", searchRateLimit, async (req, res) => {
+    const rawType = typeof req.query.type === "string" ? req.query.type : "models";
+    if (!isSupportedResourceType(rawType)) {
+      res.setHeader("Cache-Control", "no-store");
+      return res
+        .status(400)
+        .json({ error: "Invalid resource type. Supported values: models, datasets, spaces." });
+    }
+
+    const query =
+      typeof req.query.q === "string"
+        ? req.query.q
+        : typeof req.query.search === "string"
+          ? req.query.search
+          : "";
+    const sort = typeof req.query.sort === "string" ? req.query.sort : "trendingScore";
+    const direction = typeof req.query.direction === "string" ? req.query.direction : "-1";
+    const filter = typeof req.query.filter === "string" ? req.query.filter : "";
+    const cursor = typeof req.query.cursor === "string" ? req.query.cursor : "";
+    const parsedLimit =
+      typeof req.query.limit === "string" && req.query.limit.trim() !== ""
+        ? Number(req.query.limit)
+        : 24;
+    const limit = Number.isFinite(parsedLimit) ? parsedLimit : 24;
+
     try {
-      const rawType = typeof req.query.type === "string" ? req.query.type : "models";
-      if (!isSupportedResourceType(rawType)) {
-        return res
-          .status(400)
-          .json({ error: "Invalid resource type. Supported values: models, datasets, spaces." });
-      }
-
-      const query =
-        typeof req.query.q === "string"
-          ? req.query.q
-          : typeof req.query.search === "string"
-            ? req.query.search
-            : "";
-      const sort = typeof req.query.sort === "string" ? req.query.sort : "trendingScore";
-      const direction = typeof req.query.direction === "string" ? req.query.direction : "-1";
-      const filter = typeof req.query.filter === "string" ? req.query.filter : "";
-      const cursor = typeof req.query.cursor === "string" ? req.query.cursor : "";
-      const limit = typeof req.query.limit === "string" ? Number(req.query.limit) : 24;
-
       const result = await searchHubResources({
         type: rawType,
         query,
@@ -712,10 +718,29 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
         result.mode === "live" ? "public, max-age=30, stale-while-revalidate=60" : "no-store"
       );
       return res.json(result);
-    } catch {
-      return res
-        .status(500)
-        .json({ error: "Unexpected server error while searching Hugging Face Hub." });
+    } catch (err) {
+      const safeMsg = err instanceof Error ? redactPreflightSecrets(err.message) : "Unknown error";
+      console.error(`[api/hf/search] unexpected proxy failure: ${safeMsg}`);
+      res.setHeader("Cache-Control", "no-store");
+      const normalizedType =
+        rawType.toLowerCase().trim() === "dataset" || rawType.toLowerCase().trim() === "datasets"
+          ? "datasets"
+          : rawType.toLowerCase().trim() === "space" || rawType.toLowerCase().trim() === "spaces"
+            ? "spaces"
+            : "models";
+      return res.status(200).json({
+        mode: "fallback",
+        source: "local-preview",
+        type: normalizedType,
+        query: query.trim().slice(0, 160),
+        sort,
+        filter: filter.trim().slice(0, 200),
+        items: [],
+        nextCursor: null,
+        hasMore: false,
+        errorCode: "proxy_error",
+        error: "Hugging Face catalog proxy encountered an internal error; showing available native resources.",
+      });
     }
   });
 
@@ -1219,6 +1244,41 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
           inMemoryMismatchRejected,
         },
       });
+    });
+
+    expressApp.post("/api/internal/supabase-auth-sync", async (req, res) => {
+      res.setHeader("Cache-Control", "no-store");
+
+      const hasProxyHeaders = Boolean(
+        req.headers["x-forwarded-for"] ||
+          req.headers["x-forwarded-host"] ||
+          req.headers["forwarded"]
+      );
+      const remote = req.socket.remoteAddress || "";
+      const isLoopback =
+        remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1";
+      const localToken = readLocalExpressInspectToken();
+      const tokenMatches = Boolean(
+        localToken && timingSafeBearerMatch(req.headers.authorization, localToken)
+      );
+
+      if (hasProxyHeaders || !isLoopback || !tokenMatches) {
+        return res.status(403).json({
+          error: "Forbidden: internal auth sync endpoint is loopback-only.",
+        });
+      }
+
+      try {
+        const result = await syncSupabaseAuthSiteAndSmtp();
+        return res.status(result.ok ? 200 : 500).json(result);
+      } catch (err) {
+        return res.status(500).json({
+          ok: false,
+          error: redactPreflightSecrets(
+            err instanceof Error ? err.message : "Auth URL/SMTP sync failed."
+          ),
+        });
+      }
     });
   }
 

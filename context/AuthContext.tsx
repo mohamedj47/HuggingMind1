@@ -427,23 +427,64 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             .catch(() => {});
         }
 
-        // Extract any callback error from both query string and URL hash before cleaning the URL
+        // Extract any callback parameters from both query string and URL hash before cleaning the URL
         const params = new URLSearchParams(window.location.search);
         const hashRaw = window.location.hash.startsWith('#') ? window.location.hash.slice(1) : '';
         const hashParams = new URLSearchParams(hashRaw);
 
-        const callbackErrorMsg =
+        let callbackErrorMsg =
           params.get('error_description') ||
           hashParams.get('error_description') ||
           params.get('error') ||
           hashParams.get('error');
 
+        const tokenHash = params.get('token_hash');
+        const rawOtpType = params.get('type');
+        const allowedOtpTypes = new Set([
+          'signup',
+          'email',
+          'email_change',
+          'recovery',
+          'invite',
+          'magiclink',
+        ]);
+
         // detectSessionInUrl handles PKCE ?code= & implicit #access_token= hashes on client init
-        const { data } = await supabase.auth.getSession();
+        let { data, error: sessionInitError } = await supabase.auth.getSession();
         if (!mounted) return;
 
-        if (callbackErrorMsg && !data.session) {
-          setAuthCallbackError(callbackErrorMsg);
+        if (!data.session && tokenHash && rawOtpType && allowedOtpTypes.has(rawOtpType)) {
+          const otpRes = await supabase.auth.verifyOtp({
+            token_hash: tokenHash,
+            type: rawOtpType as 'signup' | 'email' | 'email_change' | 'recovery' | 'invite' | 'magiclink',
+          });
+          if (!mounted) return;
+          if (otpRes.error) {
+            callbackErrorMsg = callbackErrorMsg || otpRes.error.message;
+          } else {
+            if (rawOtpType === 'recovery') {
+              setIsPasswordRecovery(true);
+            }
+            const refreshed = await supabase.auth.getSession();
+            if (!mounted) return;
+            data = refreshed.data;
+            sessionInitError = refreshed.error;
+          }
+        } else if (!data.session && params.get('code')) {
+          const codeRes = await supabase.auth.exchangeCodeForSession(params.get('code') || '');
+          if (!mounted) return;
+          if (codeRes.error) {
+            callbackErrorMsg = callbackErrorMsg || codeRes.error.message;
+          } else {
+            const refreshed = await supabase.auth.getSession();
+            if (!mounted) return;
+            data = refreshed.data;
+            sessionInitError = refreshed.error;
+          }
+        }
+
+        if ((callbackErrorMsg || sessionInitError) && !data.session) {
+          setAuthCallbackError(callbackErrorMsg || sessionInitError?.message || 'Verification failed.');
         }
 
         const hasSensitiveHashParams =
@@ -454,11 +495,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
         if (
           params.has('code') ||
+          params.has('token_hash') ||
+          params.has('type') ||
           params.has('error') ||
           params.has('error_description') ||
           hasSensitiveHashParams
         ) {
           params.delete('code');
+          params.delete('token_hash');
+          params.delete('type');
           params.delete('error');
           params.delete('error_code');
           params.delete('error_description');
@@ -562,6 +607,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
         if (error) {
           throw toFriendlyEmailAuthError(error, 'signup', cleanEmail);
+        }
+
+        if (data.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) {
+          throw new Error(
+            'An account with this email address already exists. Please sign in or reset your password.'
+          );
         }
 
         if (data.session?.user) {

@@ -14,6 +14,7 @@ import {
   getSupabaseAccessTokenDiagnostics,
   isProductionRuntime,
   isServerlessRuntime,
+  syncSupabaseAuthSiteAndSmtp,
 } from "./server/supabaseConfig.ts";
 import { provisionLocalExpressInspectToken } from "./server/supabaseReadOnlyInspect.ts";
 
@@ -89,6 +90,16 @@ export async function start(): Promise<void> {
     console.log(
       `[Express Main Env] SUPABASE_ACCESS_TOKEN present=${tokenDiag.present} nonEmpty=${tokenDiag.nonEmpty} source=${tokenDiag.source}`
     );
+
+    if (!isProductionRuntime() && tokenDiag.nonEmpty && getResendSmtpReadiness().configured) {
+      void syncSupabaseAuthSiteAndSmtp()
+        .then((syncRes) => {
+          console.log(
+            `[Supabase Auth Sync] ok=${syncRes.ok} smtpApplied=${syncRes.smtpApplied} provider=${syncRes.smtpProvider}`
+          );
+        })
+        .catch(() => {});
+    }
 
     // Stage 1/2/3 bootstrap & verification runs ONLY when explicitly opted-in during local dev.
     // Never runs automatically in Production, Serverless, or normal app boots.

@@ -93,5 +93,21 @@ export default function handler(req: IncomingMessage, res: ServerResponse) {
     }
   }
 
-  return app(req as any, res as any);
+  try {
+    return app(req as any, res as any);
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : "Serverless handler failure";
+    const safeMsg = rawMsg
+      .replace(/hf_[a-zA-Z0-9_-]{6,}/g, "hf_[REDACTED]")
+      .replace(/Bearer\s+[^\s"']+/gi, "Bearer [REDACTED]")
+      .replace(/postgresql:\/\/[^@\s]+@/gi, "postgresql://[REDACTED]@")
+      .replace(/sbp_[a-zA-Z0-9_-]+/g, "sbp_[REDACTED]")
+      .replace(/sb_secret_[a-zA-Z0-9_-]+/g, "sb_secret_[REDACTED]");
+    console.error(`[api/index] handler failure: ${safeMsg}`);
+    if (!res.headersSent) {
+      res.statusCode = 500;
+      res.setHeader("Content-Type", "application/json; charset=utf-8");
+      res.end(JSON.stringify({ error: "Internal API handler error." }));
+    }
+  }
 }

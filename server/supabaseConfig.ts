@@ -80,6 +80,8 @@ export function isSecretLikeSupabaseKey(key: string): boolean {
 
 export function redactPreflightSecrets(text: string): string {
   return text
+    .replace(/hf_[a-zA-Z0-9_-]{6,}/g, "hf_[REDACTED]")
+    .replace(/Bearer\s+[^\s"']+/gi, "Bearer [REDACTED]")
     .replace(/postgresql:\/\/[^@\s]+@/gi, "postgresql://[REDACTED]@")
     .replace(/sbp_[a-zA-Z0-9_-]+/g, "sbp_[REDACTED]")
     .replace(/sb_secret_[a-zA-Z0-9_-]+/g, "sb_secret_[REDACTED]")
@@ -239,4 +241,159 @@ export async function ensurePublicSupabaseConfigHydrated(): Promise<void> {
   })();
 
   return hydrationPromise;
+}
+
+export const PRODUCTION_HUGGINGMIND_URL = "https://hugging-mind-brown.vercel.app";
+
+export interface SupabaseAuthSyncReport {
+  ok: boolean;
+  projectRef: string;
+  siteUrl: string;
+  uriAllowList: string[];
+  smtpApplied: boolean;
+  smtpProvider: "resend-custom-smtp" | "supabase-builtin-rate-limited";
+  missingSecretKeys: string[];
+  resendDomainStatus: string | null;
+  mailerAutoconfirm: boolean | null;
+  externalEmailEnabled: boolean | null;
+  error?: string;
+}
+
+export async function syncSupabaseAuthSiteAndSmtp(): Promise<SupabaseAuthSyncReport> {
+  const projectRef = (process.env.SUPABASE_PROJECT_REF || DEFAULT_SUPABASE_PROJECT_REF).trim();
+  const accessToken = (process.env.SUPABASE_ACCESS_TOKEN || "").trim();
+  const readiness = getResendSmtpReadiness();
+
+  const prodUrl = (process.env.PRODUCTION_SITE_URL || PRODUCTION_HUGGINGMIND_URL)
+    .trim()
+    .replace(/\/+$/, "");
+  const previewUrl = (process.env.APP_BASE_URL || process.env.APP_URL || "")
+    .trim()
+    .replace(/\/+$/, "");
+  const sharedTwinMatch = previewUrl.match(/^https:\/\/ais-dev-([^/]+)$/);
+  const sharedUrl = sharedTwinMatch ? `https://ais-pre-${sharedTwinMatch[1]}` : "";
+
+  const origins = Array.from(
+    new Set(
+      [prodUrl, previewUrl, sharedUrl, "http://localhost:3000"].filter((u) =>
+        Boolean(u && /^https?:\/\//i.test(u))
+      )
+    )
+  );
+  const uriAllowList = origins.flatMap((origin) => [
+    `${origin}/auth/callback`,
+    `${origin}/reset-password`,
+  ]);
+
+  if (!accessToken) {
+    return {
+      ok: false,
+      projectRef,
+      siteUrl: prodUrl,
+      uriAllowList,
+      smtpApplied: false,
+      smtpProvider: readiness.provider,
+      missingSecretKeys: readiness.missingSecretKeys,
+      resendDomainStatus: null,
+      mailerAutoconfirm: null,
+      externalEmailEnabled: null,
+      error: "SUPABASE_ACCESS_TOKEN is missing from process.env.",
+    };
+  }
+
+  let resendDomainStatus: string | null = null;
+  const resendKey = (process.env.RESEND_API_KEY || "").trim();
+  const senderEmail = (process.env.SMTP_SENDER_EMAIL || "").trim();
+  const senderDomain = senderEmail.includes("@") ? senderEmail.split("@")[1]?.toLowerCase() : "";
+
+  if (resendKey && senderDomain) {
+    try {
+      const domRes = await fetch("https://api.resend.com/domains", {
+        headers: { Authorization: `Bearer ${resendKey}`, Accept: "application/json" },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (domRes.ok) {
+        const domJson = (await domRes.json()) as {
+          data?: Array<{ name?: string; status?: string }>;
+        };
+        const match = (domJson.data || []).find(
+          (d) => (d.name || "").trim().toLowerCase() === senderDomain
+        );
+        resendDomainStatus = match ? String(match.status || "unknown") : "domain_not_found_in_resend";
+      } else {
+        resendDomainStatus = `resend_api_http_${domRes.status}`;
+      }
+    } catch {
+      resendDomainStatus = "resend_api_unreachable";
+    }
+  }
+
+  const patchBody: Record<string, unknown> = {
+    site_url: prodUrl,
+    uri_allow_list: uriAllowList.join(","),
+    external_email_enabled: true,
+    mailer_autoconfirm: false,
+  };
+
+  let smtpApplied = false;
+  if (readiness.configured) {
+    Object.assign(patchBody, buildSupabaseResendSmtpAuthPatch());
+    smtpApplied = true;
+  }
+
+  const patchRes = await fetch(`https://api.supabase.com/v1/projects/${projectRef}/config/auth`, {
+    method: "PATCH",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(patchBody),
+    signal: AbortSignal.timeout(12_000),
+  });
+
+  if (!patchRes.ok) {
+    const rawErr = redactPreflightSecrets(await patchRes.text());
+    return {
+      ok: false,
+      projectRef,
+      siteUrl: prodUrl,
+      uriAllowList,
+      smtpApplied: false,
+      smtpProvider: readiness.provider,
+      missingSecretKeys: readiness.missingSecretKeys,
+      resendDomainStatus,
+      mailerAutoconfirm: null,
+      externalEmailEnabled: null,
+      error: `PATCH /config/auth failed (${patchRes.status}): ${rawErr.slice(0, 220)}`,
+    };
+  }
+
+  const verifyRes = await supabaseReadOnlyGet<Record<string, unknown>>(
+    accessToken,
+    `/projects/${projectRef}/config/auth`
+  );
+  const d = verifyRes.data || {};
+
+  return {
+    ok: true,
+    projectRef,
+    siteUrl: String(d.site_url || prodUrl),
+    uriAllowList: String(d.uri_allow_list || "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean),
+    smtpApplied:
+      smtpApplied &&
+      Boolean(d.smtp_host) &&
+      Boolean(typeof d.smtp_pass === "string" && d.smtp_pass.trim().length > 0),
+    smtpProvider:
+      Boolean(d.smtp_host) && Boolean(typeof d.smtp_pass === "string" && d.smtp_pass.trim().length > 0)
+        ? "resend-custom-smtp"
+        : "supabase-builtin-rate-limited",
+    missingSecretKeys: readiness.missingSecretKeys,
+    resendDomainStatus,
+    mailerAutoconfirm: typeof d.mailer_autoconfirm === "boolean" ? d.mailer_autoconfirm : null,
+    externalEmailEnabled:
+      typeof d.external_email_enabled === "boolean" ? d.external_email_enabled : null,
+  };
 }

@@ -204,16 +204,42 @@ export async function collectReadOnlySupabaseInspection(
     );
   }
 
-  // 4. Read Auth URL config (non-secret fields only)
+  // 4. Read Auth & SMTP config (strictly non-secret fields only)
   const authRes = await supabaseReadOnlyGet<Record<string, unknown>>(
     accessToken,
     `/projects/${EXPECTED_SUPABASE_PROJECT_REF}/config/auth`
   );
   if (authRes.ok && authRes.data) {
+    const d = authRes.data;
     lines.push("\n[Auth Config Summary]");
-    lines.push(`- site_url: ${String(authRes.data.site_url || "(unset)")}`);
-    lines.push(`- uri_allow_list: ${String(authRes.data.uri_allow_list || "(unset)")}`);
-    lines.push(`- disable_signup: ${Boolean(authRes.data.disable_signup)}`);
+    lines.push(`- site_url: ${String(d.site_url || "(unset)")}`);
+    lines.push(`- uri_allow_list: ${String(d.uri_allow_list || "(unset)")}`);
+    lines.push(`- disable_signup: ${Boolean(d.disable_signup)}`);
+    lines.push(`- external_email_enabled: ${Boolean(d.external_email_enabled)}`);
+    lines.push(`- mailer_autoconfirm: ${Boolean(d.mailer_autoconfirm)}`);
+    lines.push(
+      `- mailer_allow_unverified_email_sign_ins: ${Boolean(d.mailer_allow_unverified_email_sign_ins)}`
+    );
+    lines.push(
+      `- mailer_secure_email_change_enabled: ${Boolean(d.mailer_secure_email_change_enabled)}`
+    );
+    lines.push(`- mailer_urlpaths_confirmation: ${String(d.mailer_urlpaths_confirmation || "(default)")}`);
+    lines.push(`- mailer_subjects_confirmation: ${String(d.mailer_subjects_confirmation || "(default)")}`);
+    lines.push(`- smtp_host: ${String(d.smtp_host || "(unset)")}`);
+    lines.push(`- smtp_port: ${String(d.smtp_port || "(unset)")}`);
+    lines.push(`- smtp_user: ${String(d.smtp_user || "(unset)")}`);
+    lines.push(`- smtp_admin_email: ${String(d.smtp_admin_email || "(unset)")}`);
+    lines.push(`- smtp_sender_name: ${String(d.smtp_sender_name || "(unset)")}`);
+    lines.push(`- smtp_max_frequency: ${String(d.smtp_max_frequency ?? "(unset)")}`);
+    lines.push(
+      `- hook_send_email_enabled: ${Boolean(d.hook_send_email_enabled)} (uri_set=${Boolean(d.hook_send_email_uri)})`
+    );
+    lines.push(`- has_smtp_pass: ${Boolean(typeof d.smtp_pass === "string" && d.smtp_pass.trim().length > 0)}`);
+    lines.push(`- rate_limit_email_sent: ${String(d.rate_limit_email_sent ?? "(unset)")}`);
+    const interestingAuthKeys = Object.keys(d).filter((k) =>
+      /smtp|mail|confirm|rate_limit|site_url|uri_allow|email/i.test(k)
+    );
+    lines.push(`- matching_auth_keys: ${interestingAuthKeys.join(", ")}`);
   } else {
     lines.push(
       `\n[Auth Config Summary] UNAVAILABLE (HTTP ${authRes.status}): ${redactPreflightSecrets(
@@ -221,6 +247,67 @@ export async function collectReadOnlySupabaseInspection(
       )}`
     );
   }
+
+  // 4b. Inspect recent Supabase Auth logs (read-only Management API /analytics/endpoints/logs)
+  const logsNow = new Date();
+  const logsStart = new Date(logsNow.getTime() - 24 * 60 * 60 * 1000);
+  const authLogSql = encodeURIComponent(
+    "select timestamp, event_message from auth_logs order by timestamp desc limit 30"
+  );
+  const logsRes = await supabaseReadOnlyGet<{ result?: Array<Record<string, unknown>> }>(
+    accessToken,
+    `/projects/${EXPECTED_SUPABASE_PROJECT_REF}/analytics/endpoints/logs?iso_timestamp_start=${encodeURIComponent(
+      logsStart.toISOString()
+    )}&iso_timestamp_end=${encodeURIComponent(logsNow.toISOString())}&sql=${authLogSql}`
+  );
+  if (logsRes.ok && logsRes.data && Array.isArray(logsRes.data.result)) {
+    lines.push(`\n[Supabase Auth Logs (last 24h)] count=${logsRes.data.result.length}`);
+    for (const entry of logsRes.data.result.slice(0, 20)) {
+      const ts = entry.timestamp ? String(entry.timestamp) : "?";
+      const msg = redactPreflightSecrets(String(entry.event_message || ""))
+        .replace(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, "[REDACTED_EMAIL]")
+        .slice(0, 280);
+      lines.push(`- [${ts}] ${msg}`);
+    }
+  } else {
+    lines.push(
+      `\n[Supabase Auth Logs] UNAVAILABLE (HTTP ${logsRes.status}): ${redactPreflightSecrets(
+        logsRes.message || "Permission not granted"
+      )}`
+    );
+  }
+
+  // 4c. Non-PII Auth users confirmation stats (read-only aggregate SELECT)
+  try {
+    const authStatsRes = await fetch(
+      `https://api.supabase.com/v1/projects/${EXPECTED_SUPABASE_PROJECT_REF}/database/query`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          query:
+            "SELECT COUNT(*)::int AS total_users, COUNT(*) FILTER (WHERE email_confirmed_at IS NOT NULL)::int AS confirmed_users, COUNT(*) FILTER (WHERE email_confirmed_at IS NULL)::int AS unconfirmed_users, COUNT(*) FILTER (WHERE confirmation_sent_at IS NOT NULL)::int AS confirmation_sent_users, MAX(created_at)::text AS latest_user_at, MAX(confirmation_sent_at)::text AS latest_confirmation_sent_at FROM auth.users;",
+          read_only: true,
+        }),
+        signal: AbortSignal.timeout(10_000),
+      }
+    );
+    if (authStatsRes.ok) {
+      const statsRows = (await authStatsRes.json()) as Array<Record<string, unknown>>;
+      lines.push(`\n[Auth Users Summary] ${JSON.stringify(statsRows[0] || {})}`);
+    }
+  } catch {
+    // Non-fatal
+  }
+
+  // 4c. Check process.env non-secret keys related to SMTP/Resend/Site
+  const envMailKeys = Object.keys(process.env)
+    .filter((k) => /resend|smtp|mail|site_url|app_url|vercel|supabase/i.test(k))
+    .map((k) => `${k}=${Boolean((process.env[k] || "").trim())}`);
+  lines.push(`\n[Process Env Readiness] ${envMailKeys.join(", ")}`);
 
   // 5. Strict catalog SELECT inspection (pg_catalog / information_schema only)
   try {

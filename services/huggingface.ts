@@ -3,15 +3,33 @@ import {
   getHuggingFaceEndpoints,
   HuggingFaceProvider,
 } from './ai/providers/huggingFaceProvider.ts';
-import type { RepoFileEntry, RepoFilesResponse } from '../types/hub.ts';
+import type {
+  HubErrorCode,
+  RepoFileEntry,
+  RepoFilesResponse,
+} from '../types/hub.ts';
 import {
   isChatCompatibleHubMetadata,
   isValidModelIdentifier,
 } from './ai/providers/hfCompatibility.ts';
+import {
+  buildHuggingFaceHubSearchUrl,
+  extractNextCursor,
+  isSupportedResourceType,
+  normalizeHubItem,
+  normalizeResourceType,
+  parseRetryAfterSeconds,
+  redactHfSecrets,
+} from '../utils/hfNormalizer.ts';
 import { serverProviderRegistry } from './ai/registry.ts';
 import { validateChatPayload } from './ai/validation.ts';
 
-export { isChatCompatibleHubMetadata, validateChatPayload };
+export {
+  isChatCompatibleHubMetadata,
+  isSupportedResourceType,
+  normalizeResourceType,
+  validateChatPayload,
+};
 
 export interface HuggingFaceConfig {
   hubApiUrl: string;
@@ -29,6 +47,12 @@ export interface HubSearchParams {
   filter?: string;
   limit?: number;
   cursor?: string;
+}
+
+export interface HubSearchOptions {
+  fetchFn?: typeof fetch;
+  skipCache?: boolean;
+  tokenOverride?: string | null;
 }
 
 export interface NormalizedHubItem {
@@ -92,6 +116,8 @@ export interface HubSearchResult {
   hasMore: boolean;
   cached?: boolean;
   upstreamStatus?: number;
+  errorCode?: HubErrorCode;
+  retryAfterSeconds?: number;
   error?: string;
 }
 
@@ -160,16 +186,6 @@ export class NoopChatCacheStore implements ChatCacheStore {
   public set(): void {}
 }
 
-const ALLOWED_RESOURCE_TYPES = new Set([
-  'model',
-  'models',
-  'dataset',
-  'datasets',
-  'space',
-  'spaces',
-]);
-const ALLOWED_SORTS = new Set(['trendingScore', 'downloads', 'likes', 'lastModified']);
-
 const SEARCH_CACHE_TTL_MS = 60_000;
 let activeSearchCacheStore: SearchCacheStore = new MemorySearchCacheStore(120);
 let activeChatCacheStore: ChatCacheStore = new NoopChatCacheStore();
@@ -187,9 +203,24 @@ export function getChatCacheStore(): ChatCacheStore {
   return activeChatCacheStore;
 }
 
+function sanitizeOptionalHfToken(rawToken?: string | null): string | undefined {
+  const token = rawToken?.trim();
+  if (!token) return undefined;
+  const lower = token.toLowerCase();
+  if (
+    lower === 'your_hf_token' ||
+    lower === 'replace_me' ||
+    lower === 'changeme' ||
+    lower === 'undefined' ||
+    lower === 'null'
+  ) {
+    return undefined;
+  }
+  return token;
+}
+
 function getHfToken(): string | undefined {
-  const token = process.env.HF_API_TOKEN?.trim();
-  return token ? token : undefined;
+  return sanitizeOptionalHfToken(process.env.HF_API_TOKEN);
 }
 
 export function getHuggingFaceConfig(): HuggingFaceConfig {
@@ -198,98 +229,6 @@ export function getHuggingFaceConfig(): HuggingFaceConfig {
     hubApiUrl: endpoints.hubApiUrl,
     inferenceApiUrl: endpoints.inferenceApiUrl,
     hasToken: Boolean(getHfToken()),
-  };
-}
-
-export function isSupportedResourceType(rawType?: string): boolean {
-  if (!rawType) return true;
-  return ALLOWED_RESOURCE_TYPES.has(rawType.toLowerCase().trim());
-}
-
-export function normalizeResourceType(rawType?: string): HubResourceType {
-  const value = (rawType || 'models').toLowerCase().trim();
-  if (value === 'dataset' || value === 'datasets') return 'datasets';
-  if (value === 'space' || value === 'spaces') return 'spaces';
-  return 'models';
-}
-
-function extractNextCursor(linkHeader: string | null): string | null {
-  if (!linkHeader) return null;
-  const parts = linkHeader.split(',');
-  for (const part of parts) {
-    if (part.includes('rel="next"') || part.includes("rel='next'")) {
-      const match = part.match(/<([^>]+)>/);
-      if (match?.[1]) {
-        try {
-          const parsed = new URL(match[1]);
-          return parsed.searchParams.get('cursor');
-        } catch {
-          return null;
-        }
-      }
-    }
-  }
-  return null;
-}
-
-function normalizeHubItem(raw: any, resourceType: HubResourceType): NormalizedHubItem {
-  const id = String(raw?.id || raw?.modelId || 'unknown/item');
-  const slashIdx = id.indexOf('/');
-  const derivedAuthor = slashIdx > 0 ? id.slice(0, slashIdx) : 'huggingface';
-  const derivedName = slashIdx > 0 ? id.slice(slashIdx + 1) : id;
-  const tags: string[] = Array.isArray(raw?.tags) ? raw.tags.map(String) : [];
-
-  let task: string | undefined = typeof raw?.pipeline_tag === 'string' ? raw.pipeline_tag : undefined;
-  if (!task && resourceType === 'datasets') {
-    const taskTag = tags.find((t) => t.startsWith('task_categories:'));
-    if (taskTag) task = taskTag.replace('task_categories:', '');
-  }
-
-  const cardData = raw?.cardData && typeof raw.cardData === 'object' ? raw.cardData : {};
-  const sdk =
-    typeof raw?.sdk === 'string'
-      ? raw.sdk
-      : typeof cardData.sdk === 'string'
-        ? cardData.sdk
-        : undefined;
-  const title =
-    typeof cardData.title === 'string' && cardData.title.trim()
-      ? cardData.title.trim()
-      : derivedName;
-  const description =
-    typeof cardData.short_description === 'string' && cardData.short_description.trim()
-      ? cardData.short_description.trim()
-      : typeof raw?.description === 'string' && raw.description.trim()
-        ? raw.description.trim().slice(0, 220)
-        : undefined;
-
-  const basePath = resourceType === 'models' ? '' : `${resourceType}/`;
-
-  return {
-    id,
-    name: resourceType === 'spaces' ? title : derivedName,
-    author: typeof raw?.author === 'string' && raw.author.trim() ? raw.author : derivedAuthor,
-    type: resourceType,
-    downloads: typeof raw?.downloads === 'number' ? raw.downloads : 0,
-    likes: typeof raw?.likes === 'number' ? raw.likes : 0,
-    trendingScore: typeof raw?.trendingScore === 'number' ? raw.trendingScore : undefined,
-    lastModified:
-      typeof raw?.lastModified === 'string'
-        ? raw.lastModified
-        : typeof raw?.createdAt === 'string'
-          ? raw.createdAt
-          : undefined,
-    task,
-    library: typeof raw?.library_name === 'string' ? raw.library_name : undefined,
-    sdk,
-    emoji: typeof cardData.emoji === 'string' ? cardData.emoji : undefined,
-    colorFrom: typeof cardData.colorFrom === 'string' ? cardData.colorFrom : undefined,
-    colorTo: typeof cardData.colorTo === 'string' ? cardData.colorTo : undefined,
-    description,
-    tags: tags.slice(0, 12),
-    url: `https://huggingface.co/${basePath}${id}`,
-    private: Boolean(raw?.private),
-    chatCompatible: resourceType === 'models' ? isChatCompatibleHubMetadata(task, tags) : undefined,
   };
 }
 
@@ -309,59 +248,78 @@ async function setCachedSearchSafely(key: string, value: HubSearchResult): Promi
   }
 }
 
-export async function searchHubResources(params: HubSearchParams): Promise<HubSearchResult> {
+export async function searchHubResources(
+  params: HubSearchParams,
+  options?: HubSearchOptions
+): Promise<HubSearchResult> {
   const { hubApiUrl } = getHuggingFaceConfig();
-  const token = getHfToken();
-  const resourceType = normalizeResourceType(params.type);
-  const parsedLimit = Number.isFinite(Number(params.limit)) ? Math.floor(Number(params.limit)) : 24;
-  const limit = Math.min(Math.max(parsedLimit || 24, 1), 50);
+  const token =
+    options && 'tokenOverride' in options
+      ? sanitizeOptionalHfToken(options.tokenOverride)
+      : getHfToken();
+  const fetchImpl = options?.fetchFn ?? fetch;
+  const useSharedCache = !options?.skipCache && !options?.fetchFn && !('tokenOverride' in (options || {}));
 
-  const sort = params.sort && ALLOWED_SORTS.has(params.sort) ? params.sort : 'trendingScore';
-  const direction = params.direction === '1' ? '1' : '-1';
-  const query = (params.query || '').trim().slice(0, 160);
-  const filter = (params.filter || '').trim().slice(0, 200);
-  const cursor = (params.cursor || '').trim().slice(0, 512);
+  const built = buildHuggingFaceHubSearchUrl(hubApiUrl, params);
+  const { url, resourceType, query, sort, direction, filter, limit, cursor } = built;
 
   const cacheKey = JSON.stringify({ resourceType, query, sort, direction, filter, limit, cursor });
-  const cachedEntry = await getCachedSearchSafely(cacheKey);
-  if (cachedEntry) {
-    return { ...cachedEntry, cached: true };
-  }
+  if (useSharedCache) {
+    const cachedEntry = await getCachedSearchSafely(cacheKey);
+    if (cachedEntry) {
+      return { ...cachedEntry, cached: true };
+    }
 
-  const existingInFlight = inFlightSearches.get(cacheKey);
-  if (existingInFlight) {
-    return existingInFlight;
+    const existingInFlight = inFlightSearches.get(cacheKey);
+    if (existingInFlight) {
+      return existingInFlight;
+    }
   }
 
   const runSearch = async (): Promise<HubSearchResult> => {
-    const url = new URL(`${hubApiUrl}/${resourceType}`);
-    url.searchParams.set('limit', String(limit));
-    url.searchParams.set('full', 'true');
-
-    if (cursor) url.searchParams.set('cursor', cursor);
-    if (query) url.searchParams.set('search', query);
-    if (filter) url.searchParams.set('filter', filter);
-
-    if (!(resourceType === 'spaces' && sort === 'downloads')) {
-      url.searchParams.set('sort', sort);
-      url.searchParams.set('direction', direction);
-    } else {
-      url.searchParams.set('sort', 'likes');
-      url.searchParams.set('direction', direction);
-    }
-
-    const headers: Record<string, string> = { Accept: 'application/json' };
-    if (token) {
-      headers.Authorization = `Bearer ${token}`;
-    }
-
-    try {
-      const response = await fetch(url.toString(), {
+    const requestHub = async (authToken?: string) => {
+      const headers: Record<string, string> = { Accept: 'application/json' };
+      if (authToken) {
+        headers.Authorization = `Bearer ${authToken}`;
+      }
+      return fetchImpl(url, {
         headers,
         signal: AbortSignal.timeout(15_000),
       });
+    };
+
+    try {
+      let response = await requestHub(token);
+
+      // If an expired/invalid/scoped HF_API_TOKEN caused 401/403, retry anonymously against public Hub API
+      if (token && (response.status === 401 || response.status === 403)) {
+        console.warn(
+          `[huggingface] Hub search received HTTP ${response.status} using configured HF_API_TOKEN; retrying public catalog without token.`
+        );
+        response = await requestHub(undefined);
+      }
 
       if (!response.ok) {
+        const retryAfterSeconds = parseRetryAfterSeconds(response.headers);
+        const errorCode: HubErrorCode =
+          response.status === 429
+            ? 'rate_limited'
+            : response.status === 401 || response.status === 403
+              ? 'invalid_token'
+              : 'upstream_error';
+        const errorMessage =
+          response.status === 429
+            ? retryAfterSeconds
+              ? `Hugging Face Hub rate limit reached (HTTP 429). Retry after ${retryAfterSeconds}s.`
+              : 'Hugging Face Hub rate limit reached (HTTP 429). Please retry shortly.'
+            : response.status === 401 || response.status === 403
+              ? `Hugging Face Hub rejected authorization (HTTP ${response.status}).`
+              : `Hugging Face Hub returned status ${response.status}.`;
+
+        console.warn(
+          `[huggingface] Hub search degraded (${errorCode}, status=${response.status}, type=${resourceType}): ${redactHfSecrets(errorMessage)}`
+        );
+
         return {
           mode: 'fallback',
           source: 'local-preview',
@@ -373,15 +331,35 @@ export async function searchHubResources(params: HubSearchParams): Promise<HubSe
           nextCursor: null,
           hasMore: false,
           upstreamStatus: response.status,
-          error: `Hugging Face Hub returned status ${response.status}.`,
+          errorCode,
+          ...(retryAfterSeconds ? { retryAfterSeconds } : {}),
+          error: errorMessage,
         };
       }
 
       const rawItems = await response.json();
+      if (!Array.isArray(rawItems)) {
+        console.warn(
+          `[huggingface] Hub search returned non-array payload for type=${resourceType}.`
+        );
+        return {
+          mode: 'fallback',
+          source: 'local-preview',
+          type: resourceType,
+          query,
+          sort,
+          filter,
+          items: [],
+          nextCursor: null,
+          hasMore: false,
+          upstreamStatus: 502,
+          errorCode: 'upstream_error',
+          error: 'Hugging Face Hub returned an unexpected catalog response format.',
+        };
+      }
+
       const nextCursor = extractNextCursor(response.headers.get('link'));
-      const items = Array.isArray(rawItems)
-        ? rawItems.map((item) => normalizeHubItem(item, resourceType))
-        : [];
+      const items = rawItems.map((item) => normalizeHubItem(item, resourceType));
 
       const result: HubSearchResult = {
         mode: 'live',
@@ -396,9 +374,23 @@ export async function searchHubResources(params: HubSearchParams): Promise<HubSe
         cached: false,
       };
 
-      await setCachedSearchSafely(cacheKey, result);
+      if (useSharedCache) {
+        await setCachedSearchSafely(cacheKey, result);
+      }
       return result;
     } catch (err) {
+      const isTimeout =
+        err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
+      const errorCode: HubErrorCode = isTimeout ? 'timeout' : 'network_error';
+      const safeDetail = err instanceof Error ? redactHfSecrets(err.message) : 'Network failure';
+      const errorMessage = isTimeout
+        ? 'Hugging Face Hub request timed out. Please retry.'
+        : 'Unable to reach Hugging Face Hub API right now.';
+
+      console.warn(
+        `[huggingface] Hub search failed (${errorCode}, type=${resourceType}): ${safeDetail}`
+      );
+
       return {
         mode: 'fallback',
         source: 'local-preview',
@@ -409,15 +401,15 @@ export async function searchHubResources(params: HubSearchParams): Promise<HubSe
         items: [],
         nextCursor: null,
         hasMore: false,
-        error:
-          err instanceof Error && err.name === 'TimeoutError'
-            ? 'Hugging Face Hub request timed out. Please retry.'
-            : err instanceof Error
-              ? err.message
-              : 'Unable to reach Hugging Face Hub API.',
+        errorCode,
+        error: errorMessage,
       };
     }
   };
+
+  if (!useSharedCache) {
+    return runSearch();
+  }
 
   const promise = runSearch().finally(() => {
     inFlightSearches.delete(cacheKey);
@@ -483,13 +475,13 @@ export async function getHubRepoFiles(
 
   const { hubApiUrl } = getHuggingFaceConfig();
   const token = getHfToken();
-  const headers: Record<string, string> = { Accept: 'application/json' };
-  if (token) {
-    headers.Authorization = `Bearer ${token}`;
-  }
 
-  const fetchTree = async (recursive: boolean) => {
+  const fetchTree = async (recursive: boolean, authToken?: string) => {
     const suffix = recursive ? '?recursive=true' : '';
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    if (authToken) {
+      headers.Authorization = `Bearer ${authToken}`;
+    }
     return fetch(`${hubApiUrl}/${repoType}/${safeEncodedRepoPath}/tree/main${suffix}`, {
       headers,
       signal: AbortSignal.timeout(12_000),
@@ -497,25 +489,54 @@ export async function getHubRepoFiles(
   };
 
   try {
-    let response = await fetchTree(true);
+    let response = await fetchTree(true, token);
+    if (token && (response.status === 401 || response.status === 403)) {
+      console.warn(
+        `[huggingface] Repo files lookup received HTTP ${response.status} with HF_API_TOKEN; retrying without token.`
+      );
+      response = await fetchTree(true, undefined);
+    }
+
     if (
       !response.ok &&
       response.status >= 400 &&
       response.status < 500 &&
       response.status !== 401 &&
       response.status !== 403 &&
-      response.status !== 404
+      response.status !== 404 &&
+      response.status !== 429
     ) {
-      response = await fetchTree(false);
+      response = await fetchTree(false, token);
+      if (token && (response.status === 401 || response.status === 403)) {
+        response = await fetchTree(false, undefined);
+      }
     }
 
     if (!response.ok) {
+      const retryAfterSeconds = parseRetryAfterSeconds(response.headers);
+      const errorCode: HubErrorCode =
+        response.status === 429
+          ? 'rate_limited'
+          : response.status === 401 || response.status === 403
+            ? 'invalid_token'
+            : 'upstream_error';
       const errorMsg =
-        response.status === 401 || response.status === 403
-          ? 'This repository requires authentication or license acceptance on Hugging Face before listing files.'
-          : response.status === 404
-            ? `Repository "${repoId}" files were not found on Hugging Face Hub.`
-            : `Hugging Face Hub returned status ${response.status} while listing files.`;
+        response.status === 429
+          ? retryAfterSeconds
+            ? `Hugging Face Hub rate limit reached (HTTP 429). Retry after ${retryAfterSeconds}s.`
+            : 'Hugging Face Hub rate limit reached (HTTP 429). Please retry shortly.'
+          : response.status === 401 || response.status === 403
+            ? 'This repository requires authentication or license acceptance on Hugging Face before listing files.'
+            : response.status === 404
+              ? `Repository "${repoId}" files were not found on Hugging Face Hub.`
+              : `Hugging Face Hub returned status ${response.status} while listing files.`;
+
+      if (response.status !== 404) {
+        console.warn(
+          `[huggingface] Repo files lookup degraded (${errorCode}, status=${response.status}, repo=${repoId}).`
+        );
+      }
+
       return {
         available: false,
         repoType,
@@ -527,6 +548,8 @@ export async function getHubRepoFiles(
         files: [],
         fallbackUrl,
         upstreamStatus: response.status,
+        errorCode,
+        ...(retryAfterSeconds ? { retryAfterSeconds } : {}),
         error: errorMsg,
       };
     }
@@ -595,6 +618,13 @@ export async function getHubRepoFiles(
 
     return result;
   } catch (err) {
+    const isTimeout =
+      err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
+    console.warn(
+      `[huggingface] Repo files lookup failed (${isTimeout ? 'timeout' : 'network_error'}, repo=${repoId}): ${
+        err instanceof Error ? redactHfSecrets(err.message) : 'Unknown error'
+      }`
+    );
     return {
       available: false,
       repoType,
@@ -606,10 +636,10 @@ export async function getHubRepoFiles(
       files: [],
       fallbackUrl,
       upstreamStatus: 502,
-      error:
-        err instanceof Error && err.name === 'TimeoutError'
-          ? 'Timed out while retrieving repository files from Hugging Face Hub.'
-          : 'Unable to retrieve repository file list from Hugging Face Hub.',
+      errorCode: isTimeout ? 'timeout' : 'network_error',
+      error: isTimeout
+        ? 'Timed out while retrieving repository files from Hugging Face Hub.'
+        : 'Unable to retrieve repository file list from Hugging Face Hub.',
     };
   }
 }

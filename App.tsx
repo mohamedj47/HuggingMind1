@@ -171,7 +171,7 @@ export default function App() {
   useEffect(() => {
     if (currentPath === '/auth/callback' && !authLoading && !authCallbackError) {
       const nextTarget = getQueryParam('next');
-      navigate(nextTarget && nextTarget.startsWith('/') ? nextTarget : '/');
+      navigate(nextTarget && nextTarget.startsWith('/') && !nextTarget.startsWith('//') ? nextTarget : '/');
     }
   }, [currentPath, authLoading, authCallbackError, navigate]);
 

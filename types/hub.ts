@@ -42,6 +42,15 @@ export interface ChatModelsResponse {
   error?: string;
 }
 
+export type HubErrorCode =
+  | 'missing_token'
+  | 'invalid_token'
+  | 'rate_limited'
+  | 'timeout'
+  | 'network_error'
+  | 'upstream_error'
+  | 'proxy_error';
+
 export interface HubSearchResponse {
   mode: 'live' | 'fallback';
   source: 'huggingface-hub' | 'local-preview';
@@ -54,6 +63,8 @@ export interface HubSearchResponse {
   hasMore: boolean;
   cached?: boolean;
   upstreamStatus?: number;
+  errorCode?: HubErrorCode;
+  retryAfterSeconds?: number;
   error?: string;
 }
 
@@ -98,6 +109,8 @@ export interface RepoFilesResponse {
   files: RepoFileEntry[];
   fallbackUrl: string;
   upstreamStatus?: number;
+  errorCode?: HubErrorCode;
+  retryAfterSeconds?: number;
   error?: string;
 }
 
