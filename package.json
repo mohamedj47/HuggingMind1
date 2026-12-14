@@ -7,12 +7,21 @@
     "dev": "tsx server.ts",
     "build": "vite build && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/server.cjs",
     "start": "node dist/server.cjs",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "supabase:bootstrap": "tsx scripts/supabase-bootstrap.ts",
+    "supabase:inspect": "tsx scripts/supabase-readonly-inspect.ts",
+    "supabase:migrate": "tsx scripts/supabase-migrate.ts",
+    "supabase:verify": "tsx scripts/supabase-verify.ts",
+    "verify:stages": "tsx scripts/run-stage-verification.ts"
   },
   "dependencies": {
+    "@huggingface/transformers": "^4.3.2",
+    "@supabase/supabase-js": "^2.119.2",
+    "@types/pg": "^8.23.1",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
     "lucide-react": "^0.546.0",
+    "pg": "^8.23.1",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
     "vite": "^6.2.3"

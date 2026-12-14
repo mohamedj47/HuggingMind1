@@ -1,0 +1,23 @@
+# Dependencies & builds
+node_modules/
+dist/
+.vite/
+coverage/
+
+# Environment variables & secrets (keep .env.example tracked)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+
+# Platform & CLI state
+.vercel
+.vercel/
+.supabase/
+
+# Logs & OS files
+*.log
+npm-debug.log*
+.DS_Store

@@ -1,26 +1,15 @@
-import { chromium } from "playwright";
+// STRIPPED for AI Studio runtime (playwright headless browser is not installed)
+// import { chromium } from "playwright";
 import fs from "fs";
 
 const mocks = JSON.parse(fs.readFileSync("./mocks.json", "utf8"));
 
 async function main() {
-  const browser = await chromium.launch({ headless: false });
-  const page = await browser.newPage();
-
-  for (const mock of mocks) {
-    if (mock.enabled === false) continue;
-    await page.route("**" + mock.url + "*", async (route) => {
-      if (route.request().method() !== mock.method) return route.continue();
-      if (mock.delayMs) await new Promise((r) => setTimeout(r, mock.delayMs));
-      await route.fulfill({
-        status: mock.statusCode || 200,
-        contentType: "application/json",
-        body: mock.responseBody,
-      });
-    });
-  }
-
-  await page.goto("http://localhost:3000/pages/index.html");
+  console.log(`Loaded ${mocks.length} mock routes. Use Express /api/mock/* routes in AI Studio.`);
+  // const browser = await chromium.launch({ headless: false });
+  // const page = await browser.newPage();
+  // for (const mock of mocks) { ... }
+  // await page.goto("http://localhost:3000/pages/index.html");
 }
 
 main();

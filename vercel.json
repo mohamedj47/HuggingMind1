@@ -1,0 +1,44 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "vite",
+  "buildCommand": "npm run build",
+  "outputDirectory": "dist",
+  "headers": [
+    {
+      "source": "/index.html",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=0, must-revalidate"
+        }
+      ]
+    },
+    {
+      "source": "/assets/(.*)",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=86400, stale-while-revalidate=604800"
+        }
+      ]
+    }
+  ],
+  "rewrites": [
+    {
+      "source": "/api/(.*)",
+      "destination": "/api?__vercel_path=$1"
+    },
+    {
+      "source": "/favicon.ico",
+      "destination": "/assets/logos/huggingmind-logo.svg"
+    },
+    {
+      "source": "/pages",
+      "destination": "/pages/index.html"
+    },
+    {
+      "source": "/((?!api(?:/|$)|assets/|pages/|screenshots/|scripts/|styles/|.*\\.(?:js|mjs|cjs|css|map|html|htm|json|svg|png|jpe?g|gif|webp|avif|ico|woff2?|ttf|otf|eot|txt|xml|webmanifest|wasm)$).*)",
+      "destination": "/index.html"
+    }
+  ]
+}
