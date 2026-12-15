@@ -284,7 +284,7 @@ async function run() {
         }) as any;
 
         try {
-          handler(req, res);
+          Promise.resolve(handler(req, res)).catch(reject);
         } catch (err) {
           reject(err);
         }

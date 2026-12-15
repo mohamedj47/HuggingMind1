@@ -1,6 +1,8 @@
 # Dependencies & builds
 node_modules/
 dist/
+api/_app.cjs
+api/_app.cjs.map
 .vite/
 coverage/
 
